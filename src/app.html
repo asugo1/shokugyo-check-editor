@@ -91,6 +91,14 @@ body.side-off aside{display:none}
 body.side-off #fbar{grid-column:1/3}
 body.side-off main{grid-column:1/3}
 body.side-off #btnSideOpen{display:inline-block}
+#setupBox{position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:150;display:flex;align-items:center;justify-content:center}
+#setupBox .sbin{background:#fff;border-radius:10px;padding:20px 24px;width:min(560px,92vw);display:flex;flex-direction:column;gap:10px;box-shadow:0 6px 30px rgba(0,0,0,.25)}
+#setupBox h3{margin:0;font-size:16px}
+#setupBox p{margin:0;font-size:13px;line-height:1.6}
+#setupBox textarea{width:100%;font-size:12px;padding:6px;border:1px solid var(--line);border-radius:6px;resize:none}
+#setupBox .warn{color:#8a4b00;background:#fff4e5;padding:6px 8px;border-radius:6px;font-size:12px}
+#setupBox .row{display:flex;gap:8px;justify-content:flex-end}
+.si .tag.pub{background:#2a7f8e}
 #lock{position:fixed;inset:0;background:#e9ecef;display:flex;align-items:center;justify-content:center;z-index:200}
 #lock form{background:#fff;padding:28px 32px;border-radius:10px;box-shadow:0 4px 20px rgba(0,0,0,.12);display:flex;flex-direction:column;gap:10px;width:320px}
 #lock h2{font-size:16px;margin:0}
@@ -125,6 +133,7 @@ body.side-off #btnSideOpen{display:inline-block}
     <button id="btnClearSheet" title="表示中のシートに入力した内容を消します">このシートの入力を消す</button>
     <button id="btnClearAll" title="すべてのシートの入力を消します">すべての入力を消す</button>
     <button id="btnExport" title="現在の内容をExcelファイルとして書き出します">Excelで保存</button>
+    <button id="btnSetupLink" title="先生のパソコンを使えるようにするリンクを作ります">先生用の設定リンク</button>
     <span id="roleLabel" style="font-weight:bold;font-size:12px"></span>
     <button id="btnConn" title="キーを入れ直します">ログアウト</button>
   </header>
@@ -162,14 +171,15 @@ body.side-off #btnSideOpen{display:inline-block}
 <div id="lock">
   <form id="lockForm" autocomplete="off">
     <h2>職業分野チェック表 編集アプリ</h2>
-    <p>キーを入力してください<br><small>先生は「kojinn」＋個人シートの番号（例：個人03 → kojinn3）</small></p>
+    <p>キーを入力してください<br><small>先生は個人シートの番号（例：個人03 → 3）</small></p>
+    <div id="setupMsg" style="display:none;font-size:12px;padding:6px 8px;border-radius:6px"></div>
     <input type="password" id="lockRole" autofocus>
     <div id="tokenRow" style="display:none">
-      <p style="margin:6px 0 4px"><small>共有キー（このパソコンで初めて使うときだけ必要です。管理者から配られた長いキー）</small></p>
+      <p style="margin:6px 0 4px"><small>管理者用：共有キー（GitHubで作った長いキー）</small></p>
       <input type="password" id="lockPw" style="width:100%">
     </div>
     <button class="primary" type="submit">開く</button>
-    <a href="#" id="showToken" style="font-size:11px;color:var(--muted)">共有キーを入れ直す</a>
+    <a href="#" id="showToken" style="font-size:11px;color:var(--muted)">管理者の方：共有キーを入力する</a>
     <div id="lockErr"></div>
   </form>
 </div>
@@ -487,10 +497,12 @@ async function loadWorkbook(buf, name){
   for(const sh of S.sheets) sh.id = S.hf.getSheetId(sh.name);
   addViewSheets();
   setupColGroups();
+  setupPersonalSheets();
 
   // 共有データ（GitHub）を読み込んで反映
   showLoading('みんなの入力内容を読み込んでいます…'); await tick();
   await Sync.loadAll();
+  lastPublicSig=JSON.stringify(Sync.allValues()[PUBLIC_KEY]||{});
   buildSheetList();
   applyRoleUI();
   const firstIdx = ROLE.admin ? Math.max(0, S.sheets.findIndex(s=>s.name==='設定')) : S.sheets.findIndex(s=>s.name===ROLE.sheet);
@@ -620,25 +632,33 @@ function buildColgroup(sh, cols){
 function renderRows(sh, rows, cols, from, to, opts){
   const frag=document.createDocumentFragment();
   const rowPos=new Map(); rows.forEach((r,i)=>{ if(!rowPos.has(r)) rowPos.set(r,i); });
-  const colSet=new Set(cols);
+  const pos=new Map(); cols.forEach((c,k)=>pos.set(c,k));
+  // 結合セルの列が表示順で飛び飛びになる場合（列の並べ替え時）は、連続した部分ごとに分けて描く
+  const runCache=new Map();
+  const runsOf=m=>{
+    if(runCache.has(m)) return runCache.get(m);
+    const d=cols.filter(x=>x>=m.left&&x<=m.right); const runs=[];
+    for(const x of d){ const last=runs[runs.length-1]; if(last && pos.get(x)===pos.get(last[last.length-1])+1) last.push(x); else runs.push([x]); }
+    runCache.set(m,runs); return runs;
+  };
   for(let i=from;i<to;i++){
     const r=rows[i];
     const tr=document.createElement('tr');
     tr.style.height=sh.rowH[r]+'px';
     for(const c of cols){
       const m = sh.mergeAt.get(r*1000+c);
-      let rs=1, cs=1, mr=r, mc=c;
+      let rs=1, cs=1, mr=r, mc=c, extra=false;
       if(m){
-        // 列方向：結合範囲内の最初の表示列のみ描画
-        let firstC=null, ncol=0; for(let cc=m.left;cc<=m.right;cc++) if(colSet.has(cc)){ if(firstC==null) firstC=cc; ncol++; }
-        if(c!==firstC) continue;
+        const runs=runsOf(m); const run=runs.find(rn=>rn.includes(c));
+        if(!run || c!==run[0]) continue;
         // 行方向：連続する区間の先頭のみ描画
         if(i>0 && rows[i-1]>=m.top && rows[i-1]<=m.bottom && rows[i-1]<r) continue;
         let n=1; for(let j=i+1;j<rows.length && rows[j]>=m.top && rows[j]<=m.bottom && rows[j]>rows[j-1];j++) n++;
-        rs=n; cs=ncol; mr=m.top; mc=m.left;
+        rs=n; cs=run.length; mr=m.top; mc=m.left; extra = run!==runs[0];
       }
       const td=document.createElement('td');
       if(rs>1) td.rowSpan=rs; if(cs>1) td.colSpan=cs;
+      if(extra){ paintCell(sh, td, mr, mc, m, {}); td.textContent=''; tr.appendChild(td); continue; }
       td.dataset.r=mr; td.dataset.c=mc;
       paintCell(sh, td, mr, mc, m, opts);
       tr.appendChild(td);
@@ -677,6 +697,8 @@ function paintCell(sh, td, r, c, m, opts){
   for(const [k,bd] of B){ const s=borderCss(bd); if(s) td.style[k]=s; }
   const al=st.alignment||{};
   let text = fmtVal(v, st.numFmt);
+  const ov = sh.textOverride && sh.textOverride.get(r*1000+c);
+  if(ov!=null) text=ov;
   if(!al.horizontal && typeof v==='number') td.style.textAlign='right';
   td.className='';
   if(al.wrapText || m || /\n/.test(text)) td.classList.add('w'); else if(text && !m) td.classList.add('ov');
@@ -702,6 +724,13 @@ function sheetArea(sh, forPrint){
   for(let c=g.left;c<=g.right;c++) if(!sh.colHidden[c] && !off.has(c)) cols.push(c);
   return {rows, cols};
 }
+// 表示の区分：普通のシートは1つ。個人シートは「職業分野の表」と「生活科の表」で列の並びが違うので2つ
+function sheetLayout(sh, forPrint){
+  const base=sheetArea(sh, forPrint);
+  if(!sh.sections) return [{rows:base.rows, cols:base.cols}];
+  const rowSet=new Set(base.rows);
+  return sh.sections.map(s=>({rows:s.rows.filter(r=>rowSet.has(r)), cols:s.cols.filter(c=>!sh.colHidden[c])})).filter(s=>s.rows.length);
+}
 
 /* ====================== 追加シート（B課程集計・訪問集計） ======================
    生活科集計の B課程（1〜3年）／訪問（1〜3年）の列だけを表示するシート。
@@ -710,7 +739,112 @@ const VIEW_DEFS=[
   {name:'B課程集計', title:'B課程集計　', keep:[6,17], groups:['F','J','N'], col:'AG', titleCol:'AI'},
   {name:'訪問集計',  title:'訪問集計　',  keep:[18,29], groups:['R','V','Z'], col:'AH', titleCol:'AJ'},
 ];
+/* ====================== 判定のしかた（○△●空欄）と集計の調整 ======================
+   ○ 取り組んでいる学習活動が職業分野の内容として扱える
+   △ はっきり言いきれない
+   ● 扱えるが、実際は担当生徒を生活科として扱っている・評価している
+   空欄 あてはまる学習活動がない
+   集計では ● を ○（取り扱い済み）にも △（要確認）にも混ぜず、別に表示する。 */
+const JUDGE_DESC={'○':'職業分野の内容として扱える','△':'はっきり言いきれない','●':'扱えるが、実際は生活科として扱っている・評価している'};
+const JUDGE_PROMPT='○扱える　△はっきり言いきれない　●扱えるが生活科として扱っている・評価している　空欄＝あてはまる学習活動がない';
+const JUDGE_NOTE='判定のしかた：○＝取り組んでいる学習活動が職業分野の内容として扱える　△＝はっきり言いきれない　●＝扱えるが、実際は担当生徒を生活科として扱っている・評価している　空欄＝あてはまる学習活動がない。（B課程・訪問の先生は下の「生活科」の表に入力。△・空欄で計画にある項目は桃色のセルに理由を書きます）';
+function adjustWorkbookRules(wb){
+  // 個人シート：入力の説明（選択肢の説明）を新しい基準に
+  for(const ws of wb.worksheets){
+    if(!/^個人\d+$/.test(ws.name)) continue;
+    for(const col of ['E','G']) for(let r=5;r<=34;r++){
+      const c=ws.getCell(col+r); const dv=c.dataValidation;
+      if(dv && dv.type==='list') c.dataValidation={...dv, prompt:JUDGE_PROMPT};
+    }
+  }
+  const res=wb.getWorksheet('結果'); if(!res) return;
+  let n=0;
+  const setF=(cell,f)=>{ if(f && f!==cell.formula){ cell.value={formula:f}; n++; } };
+  for(let r=12;r<=41;r++){
+    // 網羅：○があれば◎、無くて●があれば●（生活科として扱っている）
+    const R=res.getCell('R'+r); const fr=R.formula||'';
+    if(fr.endsWith(',"×","△")))')) setF(R, fr.slice(0,-'"×","△")))'.length)+`"×",IF(COUNTIF($AK${r}:$AQ${r},"●*")>0,"●","△"))))`);
+    // 気づき
+    const T=res.getCell('T'+r); const ft=T.formula||'';
+    if(ft && !ft.startsWith(`IF(R${r}="●"`)) setF(T, `IF(R${r}="●","生活科として扱っています（●）",${ft})`);
+    // 差（計画との比較）：計画にあり●なら「●」
+    for(let col=colToNum('AY'); col<=colToNum('BK'); col++){
+      const cell=res.getCell(r,col); const f=cell.formula; if(!f) continue;
+      setF(cell, f.replace(/IF\(([A-Z]+\d+)="○","◎",IF\(\1="","－","×"\)\)/, (m,a)=>`IF(${a}="○","◎",IF(${a}="","－",IF(LEFT(${a},1)="●","●","×")))`));
+    }
+  }
+  // 計画の項目数に●も含める
+  for(let col=colToNum('E'); col<=colToNum('Q'); col++){
+    const cell=res.getCell(43,col); const f=cell.formula||''; const L=numToCol(col+colToNum('AY')-colToNum('E'));
+    if(f && !f.includes('"●"')) setF(cell, f+`+COUNTIF(${L}$12:${L}$41,"●")`);
+  }
+  const e5=res.getCell('E5'); if(e5.formula && !e5.formula.includes('生活科')) setF(e5, e5.formula.replace('&"・入力なし "&', '&"・生活科で扱い "&COUNTIF($R$12:$R$41,"●")&"・入力なし "&'));
+  const i7=res.getCell('I7'); if(i7.formula && !i7.formula.includes('●計画')) setF(i7, i7.formula.replace('－計画にあるが入力なし"', '－計画にあるが入力なし　●計画にあるが生活科として扱った"').replace('、○以外の判断"', '、○以外の判断　紫＝●（生活科として扱っている）"'));
+  // ●の色（紫）
+  res.addConditionalFormatting({ref:'E12:R41', rules:[{type:'expression', priority:0, formulae:['LEFT(E12,1)="●"'], style:{fill:{type:'pattern',pattern:'solid',bgColor:{argb:'FFEBDDF7'}}, font:{color:{argb:'FF5B2C8F'},bold:true}}}]});
+  S.adjustedFormulas=n;
+}
+
+/* ====================== 計画と実際（予定していた内容の取り扱い） ======================
+   設定シートの年間指導計画で○の項目について、作業班・A課程の学年ごとに先生の判定と比べる。 */
+const PLAN_SHEET='計画と実際';
+function buildPlanSheet(wb){
+  const res=wb.getWorksheet('結果'); if(!res || wb.getWorksheet(PLAN_SHEET)) return;
+  const st=a=>JSON.parse(JSON.stringify(res.getCell(a).style||{}));
+  const groups=[
+    {label:{formula:'設定!$M$7'}, plan:'Z',  act:'AK'}, {label:{formula:'設定!$M$8'}, plan:'AA', act:'AL'},
+    {label:{formula:'設定!$M$9'}, plan:'AB', act:'AM'}, {label:{formula:'設定!$M$10'},plan:'AC', act:'AN'},
+    {label:'A課程1年', plan:'AD', act:'AO'}, {label:'A課程2年', plan:'AE', act:'AP'}, {label:'A課程3年', plan:'AF', act:'AQ'},
+  ];
+  const ws=wb.addWorksheet(PLAN_SHEET);
+  ws.pageSetup={orientation:'landscape', paperSize:9, fitToPage:true, fitToWidth:1, fitToHeight:0, printTitlesRow:'3:4', margins:{left:0.4,right:0.4,top:0.5,bottom:0.5,header:0.3,footer:0.3}};
+  ws.views=[{showGridLines:false}];
+  const last=numToCol(4+groups.length*2);
+  [5,7,22,30].forEach((w,i)=>ws.getColumn(i+1).width=w);
+  groups.forEach((g,i)=>{ ws.getColumn(5+i*2).width=7; ws.getColumn(6+i*2).width=8; });
+  const put=(addr,value,style)=>{ const c=ws.getCell(addr); c.value=value; if(style) c.style=style; return c; };
+  put('A1',{formula:'"計画と実際の比較　"&年度'},st('A1')); ws.mergeCells(`A1:${last}1`); ws.getRow(1).height=30;
+  put('A2','設定シートの年間指導計画で○（予定あり）の項目について、先生の判定と比べます。　◎予定どおり扱った（○）　●生活科として扱った　△はっきり言えない・混在　×扱っていない（空欄）　－入力なし　＋計画にはないが扱った（○）',
+      {...st('A2'), alignment:{wrapText:true, vertical:'middle', horizontal:'left'}}); ws.mergeCells(`A2:${last}2`); ws.getRow(2).height=34;
+  put('A3','指導内容（30項目）',st('A9')); ws.mergeCells('A3:D4');
+  groups.forEach((g,i)=>{
+    const c1=numToCol(5+i*2), c2=numToCol(6+i*2);
+    put(c1+'3', g.label, st('E9')); ws.mergeCells(`${c1}3:${c2}3`);
+    put(c1+'4','計画',st('E10')); put(c2+'4','実際',st('E10'));
+  });
+  ws.getRow(3).height=22; ws.getRow(4).height=20;
+  for(let i=1;i<=30;i++){
+    const r=i+4, rr=i+11, pr=i+7;
+    put('A'+r, i, st('B12')); put('B'+r,{formula:`結果!B${rr}`},st('B12')); put('C'+r,{formula:`結果!C${rr}`},st('C12')); put('D'+r,{formula:`結果!D${rr}`},st('D12'));
+    groups.forEach((g,k)=>{
+      const c1=numToCol(5+k*2), c2=numToCol(6+k*2), P=`設定!${g.plan}${pr}`, A=`結果!${g.act}${rr}`;
+      put(c1+r,{formula:`IF(${P}="○","○","")`},st('E12'));
+      put(c2+r,{formula:`IF(${P}="○",IF(${A}="○","◎",IF(${A}="","－",IF(LEFT(${A},1)="●","●",IF(${A}="空欄","×","△")))),IF(LEFT(${A},1)="○","＋",""))`},st('E12'));
+    });
+    ws.getRow(r).height=24;
+  }
+  const foot=[['計画の項目数',(p,a)=>`COUNTIF(${p},"○")`],['予定どおり扱った（◎）',(p,a)=>`COUNTIF(${a},"◎")`],['生活科として扱った（●）',(p,a)=>`COUNTIF(${a},"●")`],['未実施・要確認（×・△・－）',(p,a)=>`COUNTIF(${a},"×")+COUNTIF(${a},"△")+COUNTIF(${a},"－")`]];
+  foot.forEach(([label,fn],j)=>{
+    const r=35+j;
+    put('A'+r,label,{...st('B11'),alignment:{horizontal:'right',vertical:'middle'}}); ws.mergeCells(`A${r}:D${r}`);
+    groups.forEach((g,k)=>{ const c1=numToCol(5+k*2), c2=numToCol(6+k*2); put(c1+r,{formula:fn(`${c1}$5:${c1}$34`,`${c2}$5:${c2}$34`)},st('E12')); ws.mergeCells(`${c1}${r}:${c2}${r}`); });
+    ws.getRow(r).height=22;
+  });
+  // 色分け
+  const fill=argb=>({fill:{type:'pattern',pattern:'solid',bgColor:{argb}}});
+  groups.forEach((g,k)=>{
+    const c1=numToCol(5+k*2), c2=numToCol(6+k*2);
+    ws.addConditionalFormatting({ref:`${c1}5:${c1}34`, rules:[{type:'expression',priority:10,formulae:[`${c1}5="○"`],style:fill('FFDCE9F9')}]});
+    const rules=[['◎','FFD9F2E3'],['●','FFEBDDF7'],['×','FFF8D2D2'],['△','FFFFF2CC'],['－','FFEEEEEE'],['＋','FFDCE9F9']]
+      .map(([v,c],j)=>({type:'expression',priority:11+j,formulae:[`${c2}5="${v}"`],style:fill(c)}));
+    ws.addConditionalFormatting({ref:`${c2}5:${c2}34`, rules});
+  });
+  ws.sheetProtection={sheet:true};
+}
+
 function augmentWorkbook(wb){
+  adjustWorkbookRules(wb);
+  buildPlanSheet(wb);
   const ws=wb.getWorksheet('生活科集計'); if(!ws) return;
   const clone=o=>JSON.parse(JSON.stringify(o||{}));
   for(const d of VIEW_DEFS){
@@ -751,6 +885,20 @@ function addViewSheets(){
   }
 }
 
+/* ====================== 個人シート：判定を一番左に ======================
+   職業分野の表：判定とメモ → 段階・区分・指導内容 → 生活科の関連内容 → 内容のイメージ
+   生活科の表　：判断と理由メモ → 段階・内容・内容文 */
+function setupPersonalSheets(){
+  for(const sh of S.sheets){
+    if(sh.view || !/^個人\d+$/.test(sh.name)) continue;
+    let split=36;
+    for(let r=30;r<=Math.min(60,sh.maxRow);r++){ if(/^生活科/.test(fmtVal(getVal(sh,r,1)))){ split=r; break; } }
+    const range=(a,b)=>Array.from({length:Math.max(0,b-a+1)},(_,i)=>a+i);
+    sh.sections=[{rows:range(1,split-1), cols:[5,6,7,8,1,2,3,4,9]}, {rows:range(split,sh.maxRow), cols:[5,6,1,2,3,4]}];
+    sh.textOverride=new Map([[2*1000+4,'◀ 入力完了（全部入力したら「完了」）'],[3*1000+3,JUDGE_NOTE]]);
+  }
+}
+
 /* ====================== 作業班別：表示する作業班を選ぶ ====================== */
 const GROUP_KEY='shokugyo-groupoff-v1';
 function setupColGroups(){
@@ -763,8 +911,22 @@ function setupColGroups(){
 }
 function renderSheetOpts(sh){
   const box=$('#sheetOpts');
-  if(!sh.colGroups || !sh.colGroups.length){ box.style.display='none'; box.innerHTML=''; return; }
-  box.style.display=''; box.innerHTML='<b>表示する作業班：</b>';
+  const canPublish = ROLE.admin && !/^個人\d+$/.test(sh.name);
+  const hasGroups = sh.colGroups && sh.colGroups.length;
+  const readOnlyNote = !ROLE.admin && !canEditSheet(sh);
+  if(!canPublish && !hasGroups && !readOnlyNote){ box.style.display='none'; box.innerHTML=''; return; }
+  box.style.display=''; box.innerHTML='';
+  if(canPublish){
+    // 管理者：このシートを先生（個人キー）にも見せるか
+    const lb=document.createElement('label'); lb.title='オンにすると、先生（個人の番号で入った人）もこのシートを見られます（編集はできません）';
+    const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=isPublicSheet(sh.name);
+    cb.onchange=()=>setPublic(sh, cb.checked);
+    lb.append(cb, ' 先生にも公開する'); box.appendChild(lb);
+  }
+  if(readOnlyNote){ const s=document.createElement('span'); s.textContent='👁 管理者が公開している集計です（見るだけ）'; s.style.color='var(--muted)'; box.appendChild(s); }
+  if(!hasGroups) return;
+  if(canPublish){ const sep=document.createElement('span'); sep.textContent='｜'; sep.style.color='var(--line)'; box.appendChild(sep); }
+  const b=document.createElement('b'); b.textContent='表示する作業班：'; box.appendChild(b);
   sh.colGroups.forEach((g,i)=>{
     const label=fmtVal(getVal(sh,g.head[0],g.head[1]))||`（班${i+1}：未設定）`;
     const lb=document.createElement('label'); const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=!sh.groupOff.has(i);
@@ -790,7 +952,27 @@ function showSheet(idx, focusAddr){
   renderSheetOpts(sh);
   const wrap=$('#gridWrap'); wrap.innerHTML='';
   S.rendered=new Map();
-  const {rows, cols} = sheetArea(sh,false);
+  if(observer) observer.disconnect();
+  const layout=sheetLayout(sh,false);
+  S.viewSections=layout;
+  if(layout.length>1){
+    // 区分ごとに表を作って縦に並べる（個人シート：行数が少ないので一度に描画）
+    S.viewRows=layout.flatMap(s=>s.rows); S.viewCols=layout[0].cols; S.viewNext=S.viewRows.length;
+    for(const sec of layout){
+      const tbl=document.createElement('table'); tbl.className='xl';
+      const {cg,w}=buildColgroup(sh,sec.cols); tbl.style.width=w+'px'; tbl.appendChild(cg);
+      const tb=document.createElement('tbody'); tbl.appendChild(tb);
+      tb.appendChild(renderRows(sh, sec.rows, sec.cols, 0, sec.rows.length, {interactive:true, register:true}));
+      wrap.appendChild(tbl);
+    }
+    applyFit();
+    $('#main').scrollTop=0; $('#main').scrollLeft=0;
+    S.sel=null; updateFbar();
+    setStatus(`${sh.name}　${canEditSheet(sh)&&sh.protected?'（入力できるのは青枠が出るセルのみ）':''}`);
+    if(focusAddr){ const p=parseAddr(focusAddr); const td=p&&S.rendered.get(p.r*1000+p.c); if(td){ selectCell(p.r,p.c); td.scrollIntoView({block:'center',inline:'nearest'}); } }
+    return;
+  }
+  const {rows, cols} = layout[0];
   S.viewRows=rows; S.viewCols=cols; S.viewNext=0;
   const tbl=document.createElement('table'); tbl.className='xl';
   const {cg,w}=buildColgroup(sh,cols); tbl.style.width=w+'px'; tbl.appendChild(cg);
@@ -817,11 +999,12 @@ function showSheet(idx, focusAddr){
 /* 画面いっぱいに表示：周りのパネルを隠し、シートの幅を画面に合わせて拡大・縮小する */
 function isFull(){ return document.body.classList.contains('full'); }
 function applyFit(){
-  const tbl=$('#gridWrap table.xl'); if(!tbl) return;
-  if(!isFull()){ tbl.style.zoom=''; return; }
-  const w=parseFloat(tbl.style.width)||tbl.offsetWidth;
+  const tbls=[...document.querySelectorAll('#gridWrap table.xl')]; if(!tbls.length) return;
+  if(!isFull()){ tbls.forEach(t=>t.style.zoom=''); return; }
+  const w=Math.max(...tbls.map(t=>parseFloat(t.style.width)||t.offsetWidth));
   const avail=$('#main').clientWidth-24;
-  tbl.style.zoom = Math.max(0.3, Math.min(2, avail/w)).toFixed(3);
+  const z=Math.max(0.3, Math.min(2, avail/w)).toFixed(3);
+  tbls.forEach(t=>t.style.zoom=z);
 }
 function setFull(on){
   closeEditor();
@@ -898,7 +1081,10 @@ function openEditor(r,c, initial){
     const mn=document.createElement('div'); mn.id='menu';
     mn.style.left=rc.left+'px'; mn.style.top=(rc.top+rc.height)+'px'; mn.style.minWidth=Math.max(120,rc.width)+'px';
     const cur=fmtVal(getVal(sh,r,c));
-    opts.forEach(o=>{ const d=document.createElement('div'); d.textContent=o; if(o===cur) d.classList.add('k'); d.onclick=()=>{ commit(r,c,o); closeEditor(); moveSel(1,0); }; mn.appendChild(d); });
+    const desc = /^個人\d+$/.test(sh.name) && r<=34;
+    opts.forEach(o=>{ const d=document.createElement('div'); d.dataset.v=o;
+      if(desc && JUDGE_DESC[o]) d.innerHTML=`<b>${o}</b>　<small style="color:#5f6b7a">${JUDGE_DESC[o]}</small>`; else d.textContent=o;
+      if(o===cur) d.classList.add('k'); d.onclick=()=>{ commit(r,c,o); closeEditor(); moveSel(1,0); }; mn.appendChild(d); });
     const clr=document.createElement('div'); clr.className='clr'; clr.textContent='（空欄にする）'; clr.onclick=()=>{ commit(r,c,''); closeEditor(); }; mn.appendChild(clr);
     $('#gridWrap').appendChild(mn);
     editorState={r,c,menu:true,opts};
@@ -933,15 +1119,19 @@ function commit(r,c,val){
 }
 function moveSel(dr,dc){
   if(!S.sel) return;
-  const rows=S.viewRows, cols=S.viewCols;
+  const rows=S.viewRows;
+  const colsOf=r=>{ const sec=(S.viewSections||[]).find(s=>s.rows.includes(r)); return sec? sec.cols : S.viewCols; };
+  let cols=colsOf(S.sel.r);
   let ri=rows.indexOf(S.sel.r), ci=cols.indexOf(S.sel.c);
   const sh=S.sheets[S.cur];
   const m=sh.mergeAt.get(S.sel.r*1000+S.sel.c);
   if(m && dr>0) ri=rows.indexOf(rows.find(x=>x>m.bottom)??rows[rows.length-1])-1;
-  if(m && dc>0) ci=cols.indexOf(cols.find(x=>x>m.right)??cols[cols.length-1])-1;
+  if(m && dc>0){ const k=cols.findIndex((x,j)=>j>ci && (x<m.left||x>m.right)); ci=(k<0?cols.length:k)-1; }
   for(let k=0;k<500;k++){
     ri+=dr; ci+=dc;
-    if(ri<0||ri>=rows.length||ci<0||ci>=cols.length) return;
+    if(ri<0||ri>=rows.length) return;
+    if(dr){ const nc=colsOf(rows[ri]); if(nc!==cols){ const j=nc.indexOf(S.sel.c); if(j<0) continue; cols=nc; ci=j; } }
+    if(ci<0||ci>=cols.length) return;
     const r=rows[ri], c=cols[ci];
     const mm=sh.mergeAt.get(r*1000+c); const R=mm?mm.top:r, C=mm?mm.left:c;
     if(S.rendered.has(R*1000+C) && (R!==S.sel.r||C!==S.sel.c)){
@@ -980,7 +1170,7 @@ function handleMenuKey(e){
   else if(e.key==='Enter'){ e.preventDefault(); if(i>=0) items[i].click(); }
   else if(e.key==='Escape'){ e.preventDefault(); closeEditor(); }
   else if(e.key==='Delete'||e.key==='Backspace'){ e.preventDefault(); items[items.length-1].click(); }
-  else { const hit=items.find(x=>x.textContent===e.key); if(hit){ e.preventDefault(); hit.click(); } }
+  else { const hit=items.find(x=>x.dataset.v===e.key); if(hit){ e.preventDefault(); hit.click(); } }
 }
 
 /* ====================== シート一覧 ====================== */
@@ -992,20 +1182,28 @@ function sheetTag(sh){
   return {reg, label: reg? t.replace(/^個人\d+\s*　?/,'').replace(/\s*さん$/,'') : '未登録', status:st};
 }
 function buildSheetList(){
-  const box=$('#sheetList'); box.innerHTML='';
+  const box=$('#sheetList');
+  const prevChecked = new Set(selectedSheets().map(s=>s.name));
+  const hadList = box.children.length>0;
+  box.innerHTML='';
   let saved=null; try{ saved=JSON.parse(localStorage.getItem(PDF_SEL_KEY)||'null'); }catch(e){}
   let lastGrp=null;
-  // 表示順：追加シート（B課程集計・訪問集計）は生活科集計のすぐ後ろ
+  // 表示順：追加シート（B課程集計・訪問集計・計画と実際）は生活科集計のすぐ後ろ
   const order=[];
-  S.sheets.forEach(sh=>{ if(sh.view) return; order.push(sh); if(sh.name==='生活科集計') S.sheets.filter(v=>v.view).forEach(v=>order.push(v)); });
-  if(!ROLE.admin){ const k=order.findIndex(s=>s.name===ROLE.sheet); if(k>0) order.unshift(order.splice(k,1)[0]); } // 個人キー：自分のシートを一番上に
+  const after=[...S.sheets.filter(v=>v.view), ...S.sheets.filter(v=>v.name===PLAN_SHEET)];
+  S.sheets.forEach(sh=>{ if(after.includes(sh)) return; order.push(sh); if(sh.name==='生活科集計') after.forEach(v=>order.push(v)); });
+  if(!ROLE.admin){
+    // 個人キー：自分のシート → 公開されている集計 → ほかの先生の入力状況
+    const own=order.filter(s=>s.name===ROLE.sheet), pub=order.filter(s=>!/^個人\d+/.test(s.name)), rest=order.filter(s=>/^個人\d+/.test(s.name) && s.name!==ROLE.sheet);
+    order.length=0; order.push(...own, ...pub, ...rest);
+  }
   order.forEach(sh=>{
     const i=sh.idx;
     const isPerson=/^個人\d+/.test(sh.name);
     const readOnly = !canViewSheet(sh) && isPerson; // 個人キー：ほかの先生は入力状況だけ表示
     if(!canViewSheet(sh) && !readOnly) return;
     if(readOnly){ const t=sheetTag(sh); if(!t || !t.reg) return; } // 未登録のシートは出さない
-    const grp = isPerson ? (ROLE.admin ? '個人シート' : (readOnly ? 'ほかの先生の入力状況' : '自分のシート')) : '集計・設定シート';
+    const grp = isPerson ? (ROLE.admin ? '個人シート' : (readOnly ? 'ほかの先生の入力状況' : '自分のシート')) : (ROLE.admin ? '集計・設定シート' : '公開されている集計（見るだけ）');
     if(grp!==lastGrp){ const g=document.createElement('div'); g.className='grp'; g.textContent=grp; box.appendChild(g); lastGrp=grp; }
     const el=document.createElement('div'); el.className='si'+(readOnly?' ro':''); el.dataset.i=i;
     if(readOnly){
@@ -1014,7 +1212,8 @@ function buildSheetList(){
       el.append(cb,nm,tg); el.title='入力状況のみ表示しています（内容は開けません）';
       box.appendChild(el); return;
     }
-    const cb=document.createElement('input'); cb.type='checkbox'; cb.title='PDFに含める'; cb.checked = !ROLE.admin ? true : (saved ? saved.includes(sh.name) : false);
+    const cb=document.createElement('input'); cb.type='checkbox'; cb.title='PDFに含める';
+    cb.checked = hadList ? prevChecked.has(sh.name) : (!ROLE.admin ? sh.name===ROLE.sheet : (saved ? saved.includes(sh.name) : false));
     cb.addEventListener('click',e=>{ e.stopPropagation(); }); cb.addEventListener('change',()=>{ saveSel(); });
     const nm=document.createElement('span'); nm.className='nm';
     const tg=document.createElement('span'); tg.className='tag'; tg.style.display='none';
@@ -1030,7 +1229,10 @@ function updateSheetTags(){
     const nm=el.querySelector('.nm'), tg=el.querySelector('.tag');
     if(t){ nm.textContent = sh.name + (t.reg? '　'+t.label : ''); nm.style.color=t.reg?'':'#9aa5b1';
       if(t.reg && t.status){ tg.style.display=''; tg.textContent=t.status; tg.className='tag'+(t.status==='完了'?' done':(t.status==='未着手'?'':' wip')); } else tg.style.display='none';
-    } else { nm.textContent=sh.name; tg.style.display='none'; }
+    } else {
+      nm.textContent=sh.name;
+      if(ROLE.admin && isPublicSheet(sh.name)){ tg.style.display=''; tg.textContent='先生に公開'; tg.className='tag pub'; } else tg.style.display='none';
+    }
   });
 }
 function selectedSheets(){ return [...document.querySelectorAll('.si')].filter(el=>el.querySelector('input').checked).map(el=>S.sheets[+el.dataset.i]); }
@@ -1039,7 +1241,7 @@ function updateSelCount(){ const n=selectedSheets().length; $('#selCount').textC
 function setChecks(pred){ document.querySelectorAll('.si').forEach(el=>{ el.querySelector('input').checked=!!pred(S.sheets[+el.dataset.i]); }); saveSel(); }
 $('#selAll').onclick=()=>setChecks(()=>true);
 $('#selNone').onclick=()=>setChecks(()=>false);
-$('#selMain').onclick=()=>setChecks(sh=>['結果','作業班別','課程別','生活科集計','B課程集計','訪問集計'].includes(sh.name));
+$('#selMain').onclick=()=>setChecks(sh=>['結果','作業班別','課程別','生活科集計','B課程集計','訪問集計',PLAN_SHEET].includes(sh.name));
 $('#selPeople').onclick=()=>setChecks(sh=>{ const t=sheetTag(sh); return t&&t.reg; });
 
 /* ====================== ページ分割（PDF・印刷共通） ====================== */
@@ -1049,45 +1251,57 @@ function pageGeom(sh){
   const m=sh.margins; const ml=m.l*25.4, mr=m.r*25.4, mt=m.t*25.4, mb=m.b*25.4;
   return {W,H,ml,mr,mt,mb, cw:(W-ml-mr), ch:(H-mt-mb)};
 }
-// シートを印刷ページ（行番号配列のリスト）に分割する
+// シートを印刷ページに分割する。ページは [{s:区分番号, r:行番号}, ...] の配列
 async function paginate(sh){
-  const {rows, cols} = sheetArea(sh, true);
-  // 末尾の空行を除く
-  while(rows.length>1){ const r=rows[rows.length-1]; let empty=true; for(const c of cols){ const v=getVal(sh,r,c); if(v!==null&&v!==''){empty=false;break;} if(sh.mergeAt.has(r*1000+c)&&sh.mergeAt.get(r*1000+c).top!==r){empty=false;break;} } if(!empty) break; rows.pop(); }
+  const layout = sheetLayout(sh, true);
+  // 末尾の空行を除く（最後の区分のみ）
+  const last=layout[layout.length-1];
+  while(last.rows.length>1){ const r=last.rows[last.rows.length-1]; let empty=true; for(const c of last.cols){ const v=getVal(sh,r,c); if(v!==null&&v!==''){empty=false;break;} if(sh.mergeAt.has(r*1000+c)&&sh.mergeAt.get(r*1000+c).top!==r){empty=false;break;} } if(!empty) break; last.rows.pop(); }
   const stage=$('#stage'); stage.innerHTML='';
-  const tbl=document.createElement('table'); tbl.className='xl';
-  const {cg,w}=buildColgroup(sh,cols); tbl.style.width=w+'px'; tbl.appendChild(cg);
-  const tb=document.createElement('tbody'); tbl.appendChild(tb);
-  tb.appendChild(renderRows(sh, rows, cols, 0, rows.length, {lazy:true}));
-  stage.appendChild(tbl);
-  await tick();
-  const heights=[...tb.children].map(tr=>tr.getBoundingClientRect().height);
-  const tableW = tbl.getBoundingClientRect().width;
-  stage.innerHTML='';
+  const items=[]; let tableW=0;
+  for(let s=0;s<layout.length;s++){
+    const {rows,cols}=layout[s];
+    const tbl=document.createElement('table'); tbl.className='xl';
+    const {cg,w}=buildColgroup(sh,cols); tbl.style.width=w+'px'; tbl.appendChild(cg);
+    const tb=document.createElement('tbody'); tbl.appendChild(tb);
+    tb.appendChild(renderRows(sh, rows, cols, 0, rows.length, {lazy:true}));
+    stage.appendChild(tbl);
+    await tick();
+    [...tb.children].forEach((tr,i)=>items.push({s, r:rows[i], h:tr.getBoundingClientRect().height}));
+    tableW=Math.max(tableW, tbl.getBoundingClientRect().width);
+    stage.innerHTML='';
+  }
   const g=pageGeom(sh);
   const cwPx=g.cw*MM2PX, chPx=g.ch*MM2PX;
   let scale = sh.fitWidth ? Math.min(1, cwPx/tableW) : Math.min(sh.scale/100, cwPx/tableW);
   const pageH = chPx/scale;
-  const titles = sh.printTitles ? rows.filter(r=>r>=sh.printTitles[0]&&r<=sh.printTitles[1]) : [];
-  const titleH = titles.reduce((a,r)=>a+heights[rows.indexOf(r)],0);
+  const isTitle = it => sh.printTitles && it.r>=sh.printTitles[0] && it.r<=sh.printTitles[1];
   const pages=[]; let cur=[], h=0;
-  for(let i=0;i<rows.length;i++){
-    const rh=heights[i];
-    if(cur.length && h+rh>pageH){
+  for(const it of items){
+    if(cur.length && h+it.h>pageH){
       pages.push(cur);
-      cur = titles.filter(t=>t<rows[i]); h = cur.length?titleH:0;
+      // 見出し行は同じ区分の中だけで繰り返す
+      cur = items.filter(t=>isTitle(t) && t.s===it.s && t.r<it.r); h = cur.reduce((a,t)=>a+t.h,0);
     }
-    cur.push(rows[i]); h+=rh;
+    cur.push(it); h+=it.h;
   }
   if(cur.length) pages.push(cur);
-  return {pages, cols, scale, geom:g, tableW};
+  return {pages, layout, scale, geom:g, tableW};
 }
-function buildPageTable(sh, prow, cols){
-  const tbl=document.createElement('table'); tbl.className='xl';
-  const {cg,w}=buildColgroup(sh,cols); tbl.style.width=w+'px'; tbl.appendChild(cg);
-  const tb=document.createElement('tbody'); tbl.appendChild(tb);
-  tb.appendChild(renderRows(sh, prow, cols, 0, prow.length, {}));
-  return tbl;
+function buildPageTable(sh, page, plan){
+  const box=document.createElement('div'); box.style.background='#fff'; box.style.display='inline-block';
+  let i=0;
+  while(i<page.length){
+    const s=page[i].s; const rows=[];
+    while(i<page.length && page[i].s===s){ rows.push(page[i].r); i++; }
+    const cols=plan.layout[s].cols;
+    const tbl=document.createElement('table'); tbl.className='xl';
+    const {cg,w}=buildColgroup(sh,cols); tbl.style.width=w+'px'; tbl.appendChild(cg);
+    const tb=document.createElement('tbody'); tbl.appendChild(tb);
+    tb.appendChild(renderRows(sh, rows, cols, 0, rows.length, {}));
+    box.appendChild(tbl);
+  }
+  return box;
 }
 
 /* ====================== PDF作成 ====================== */
@@ -1111,7 +1325,7 @@ async function makePdf(){
       for(let pi=0;pi<plan.pages.length;pi++){
         doneP++; progress(0.15+0.85*doneP/total, `${sh.name}　${pi+1}/${plan.pages.length} ページ（全体 ${doneP}/${total}）`);
         const stage=$('#stage'); stage.innerHTML='';
-        const tbl=buildPageTable(sh, plan.pages[pi], plan.cols); stage.appendChild(tbl);
+        const tbl=buildPageTable(sh, plan.pages[pi], plan); stage.appendChild(tbl);
         await tick();
         const pxScale = Math.min(2.5, Math.max(1.5, 2400/plan.tableW));
         const canvas = await html2canvas(tbl,{scale:pxScale,backgroundColor:'#ffffff',logging:false,useCORS:false});
@@ -1147,7 +1361,7 @@ async function printSheets(){
       plan.pages.forEach((prow,pi)=>{
         const pg=document.createElement('div'); pg.className='ppage';
         pg.style.width=g.cw+'mm'; pg.style.height=(g.ch-1)+'mm';
-        const tbl=buildPageTable(sh, prow, plan.cols); tbl.style.zoom=plan.scale;
+        const tbl=buildPageTable(sh, prow, plan); tbl.style.zoom=plan.scale;
         pg.appendChild(tbl); root.appendChild(pg);
       });
     }
@@ -1297,6 +1511,7 @@ const Sync = {
         if(Object.keys(remote).length){
           const res=this.applyRemote(remote,false);
           if(res.n){ refreshAfterChange(res.changes); updateFbar(); setStatus(`他の人の入力を反映しました（${res.n} セル）`); }
+          onPublicMaybeChanged();
         }
       }
       this.error=null; this.lastOk=new Date();
@@ -1324,7 +1539,7 @@ const Sync = {
           const cur=this.files[sn]||{sha:null,map:{}};
           const next={...cur.map};
           for(const [a,v] of Object.entries(sent)){ if(v===''||v==null) delete next[a]; else next[a]=v; }
-          const keys=Object.keys(next).sort((x,y)=>{ const p=parseAddr(x), q=parseAddr(y); return (p.r-q.r)||(p.c-q.c); });
+          const keys=Object.keys(next).sort((x,y)=>{ const p=parseAddr(x), q=parseAddr(y); if(!p||!q) return String(x).localeCompare(String(y)); return (p.r-q.r)||(p.c-q.c); });
           const body={ message:`${sn} を更新`, content:b64EncodeUtf8(JSON.stringify(Object.fromEntries(keys.map(k=>[k,next[k]])),null,1)), branch:DATA.branch };
           if(cur.sha) body.sha=cur.sha;
           const r=await this.api(this.filePath(sn), {method:'PUT', body});
@@ -1393,7 +1608,7 @@ $('#btnClearSheet').onclick=()=>{
   setStatus(`「${sh.name}」の入力を消しました`);
 };
 $('#btnClearAll').onclick=()=>{
-  const all=Sync.allValues(); const n=Object.values(all).reduce((a,o)=>a+Object.keys(o).length,0);
+  const all=Object.fromEntries(Object.entries(Sync.allValues()).filter(([k])=>!k.startsWith("_"))); const n=Object.values(all).reduce((a,o)=>a+Object.keys(o).length,0);
   if(!n){ alert('消す入力がありません。'); return; }
   if(!confirm(`すべてのシートの入力（${n} セル）を消します。設定シートの先生の登録も消えます。\nほかの先生の画面からも消えます。よろしいですか？`)) return;
   const word=prompt('本当に消す場合は「すべて消す」と入力してください'); if(word==null || word.trim()!=='すべて消す'){ alert('取り消しました。'); return; }
@@ -1408,24 +1623,65 @@ $('#btnConn').onclick=()=>{
 
 /* ====================== 権限（管理者／個人） ======================
    管理者キー：すべてのシートを表示・編集（キーは公開ページに書かず、ハッシュ値で照合）
-   個人キー「kojinn◯」：個人◯（例：kojinn3 → 個人03）のシートだけを表示・編集
+   個人キー：個人シートの番号だけ（例：3 → 個人03）。自分のシートを表示・編集、
+             ほかの先生のシートは入力状況のみ、管理者が「先生にも公開」にした集計シートは表示のみ。
    ※ アプリの中での制限（共有キーを使えば技術的には回避できる）。 */
-const ROLE_KEY='shokugyo-role-v1';
+const ROLE_KEY='shokugyo-role-v2';
 let ROLE={admin:false, sheet:null, key:''};
-const ADMIN_HASH='c23c1e1ac83277c53b9efbff65b20ff64922d6b052f1b985e9e25ef0d9fd98df';
+const ADMIN_HASH='7c83a2ac2ace3595d6404846d1607288ac59ca0aa11f0eb8fcd125489aa26204';
 async function sha256hex(s){ const h=await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)); return [...new Uint8Array(h)].map(b=>b.toString(16).padStart(2,'0')).join(''); }
 async function parseRole(s){
   const k=String(s||'').normalize('NFKC').trim().toLowerCase();
   if(k && window.crypto && crypto.subtle && await sha256hex(k)===ADMIN_HASH) return {admin:true, sheet:null, key:k};
-  const m=/^kojinn0*(\d{1,3})$/.exec(k);
+  const m=/^(?:個人)?0*(\d{1,3})$/.exec(k);
   if(m && +m[1]>=1) return {admin:false, sheet:'個人'+String(+m[1]).padStart(2,'0'), key:k};
   return null;
 }
-function canViewSheet(sh){ return !!sh && (ROLE.admin || sh.name===ROLE.sheet); }
-function canEditSheet(sh){ return canViewSheet(sh); }
+/* 集計シートの公開設定（管理者が「先生にも公開」にしたシート）。共有データの「_公開設定」に保存 */
+const PUBLIC_KEY='_公開設定';
+function isPublicSheet(name){ const v=Sync.allValues()[PUBLIC_KEY]||{}; return !!v[name]; }
+function canViewSheet(sh){ return !!sh && (ROLE.admin || sh.name===ROLE.sheet || (!/^個人\d+$/.test(sh.name) && isPublicSheet(sh.name))); }
+function canEditSheet(sh){ return !!sh && (ROLE.admin || sh.name===ROLE.sheet); }
+function setPublic(sh, on){
+  Sync.queue(PUBLIC_KEY, sh.name, on?'1':'');
+  buildSheetList(); document.querySelectorAll('.si').forEach(el=>el.classList.toggle('active', +el.dataset.i===S.cur));
+  setStatus(on? `「${sh.name}」を先生にも公開しました` : `「${sh.name}」の公開をやめました`);
+}
+let lastPublicSig='';
+function onPublicMaybeChanged(){
+  const sig=JSON.stringify(Sync.allValues()[PUBLIC_KEY]||{});
+  if(sig===lastPublicSig) return; lastPublicSig=sig;
+  if(!S.sheets.length) return;
+  buildSheetList();
+  if(S.cur>=0 && !canViewSheet(S.sheets[S.cur])){ const i=S.sheets.findIndex(s=>s.name===ROLE.sheet); if(i>=0) showSheet(i); }
+  else document.querySelectorAll('.si').forEach(el=>el.classList.toggle('active', +el.dataset.i===S.cur));
+}
+/* 先生用の設定リンク：開くだけでそのパソコンに共有キーが記憶される（#以降はサーバーに送られない） */
+function b64urlEncode(s){ return btoa(unescape(encodeURIComponent(s))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''); }
+function b64urlDecode(s){ s=s.replace(/-/g,'+').replace(/_/g,'/'); while(s.length%4) s+='='; return decodeURIComponent(escape(atob(s))); }
+function makeSetupLink(){ return location.origin+location.pathname+'#setup='+b64urlEncode('gh1:'+Sync.token); }
+function readSetupLink(){
+  const m=/[#&]setup=([A-Za-z0-9_-]+)/.exec(location.hash); if(!m) return null;
+  history.replaceState(null,'',location.pathname+location.search); // アドレス欄からキーを消す
+  try{ const v=b64urlDecode(m[1]); return v.startsWith('gh1:')? v.slice(4) : null; }catch(e){ return null; }
+}
+$('#btnSetupLink').onclick=()=>{
+  const link=makeSetupLink();
+  const box=document.createElement('div'); box.id='setupBox';
+  box.innerHTML=`<div class="sbin"><h3>先生用の設定リンク</h3>
+    <p>このリンクを先生に送ってください。先生がリンクを1回開くと、そのパソコンでアプリが使えるようになります（以後は番号を入れるだけ）。</p>
+    <textarea readonly rows="3"></textarea>
+    <p class="warn">⚠ このリンクを知っている人は、データを読み書きできます。先生以外には送らないでください。漏れたときは共有キーを作り直してください。</p>
+    <div class="row"><button class="primary" id="sbCopy">リンクをコピー</button><button id="sbClose">閉じる</button></div></div>`;
+  document.body.appendChild(box);
+  const ta=box.querySelector('textarea'); ta.value=link; ta.select();
+  box.querySelector('#sbCopy').onclick=async()=>{ try{ await navigator.clipboard.writeText(link); box.querySelector('#sbCopy').textContent='コピーしました'; }catch(e){ ta.select(); document.execCommand('copy'); box.querySelector('#sbCopy').textContent='コピーしました'; } };
+  box.querySelector('#sbClose').onclick=()=>box.remove();
+  box.addEventListener('click',e=>{ if(e.target===box) box.remove(); });
+};
 function applyRoleUI(){
   const hide=(sel,h)=>{ const el=$(sel); if(el) el.style.display=h?'none':''; };
-  hide('#btnClearAll', !ROLE.admin); hide('#btnExport', !ROLE.admin); hide('aside .tools', !ROLE.admin);
+  hide('#btnClearAll', !ROLE.admin); hide('#btnExport', !ROLE.admin); hide('aside .tools', !ROLE.admin); hide('#btnSetupLink', !ROLE.admin);
   if(ROLE.admin){ $('#roleLabel').textContent='管理者'; }
   else {
     const sh=S.sheets.find(s=>s.name===ROLE.sheet);
@@ -1451,10 +1707,18 @@ window.verifyFormulas = function(){
 
 /* ====================== 起動 ====================== */
 /* ログイン画面
-   ・キー（管理者キー / kojinn◯）は毎回ではなく、ログアウトするまでこのブラウザに記憶
+   ・キー（管理者キー / 個人シートの番号）は毎回ではなく、ログアウトするまでこのブラウザに記憶
    ・共有キー（GitHubのアクセストークン）はそのパソコンで初めて使うときだけ入力し、記憶する */
 function waitConnect(){
   return new Promise(async res=>{
+    const msg=(t,ok)=>{ const el=$('#setupMsg'); el.style.display=''; el.textContent=t; el.style.background=ok?'#e6f4ea':'#fff4e5'; el.style.color=ok?'#1e6b34':'#8a4b00'; };
+    // 設定リンクから開いた場合：共有キーを記憶
+    const fromLink=readSetupLink();
+    if(fromLink){
+      const err=await Sync.check(fromLink).catch(()=> 'GitHubに接続できませんでした');
+      if(!err){ localStorage.setItem(TOKEN_KEY, fromLink); msg('✓ このパソコンの設定が完了しました。番号を入力して「開く」を押してください。', true); }
+      else msg('設定リンクが使えませんでした（'+err+'）。管理者に新しいリンクをもらってください。', false);
+    }
     const savedToken=localStorage.getItem(TOKEN_KEY);
     const savedRole=await parseRole(localStorage.getItem(ROLE_KEY));
     let tokenOk=false;
@@ -1462,15 +1726,17 @@ function waitConnect(){
       const err=await Sync.check(savedToken).catch(()=> 'GitHubに接続できませんでした');
       if(!err) tokenOk=true; else $('#lockErr').textContent='共有キー：'+err;
     }
-    if(tokenOk && savedRole){ ROLE=savedRole; $('#lock').remove(); return res(); }
-    $('#tokenRow').style.display = tokenOk ? 'none' : '';
-    $('#showToken').style.display = tokenOk ? '' : 'none';
+    if(tokenOk && savedRole && !fromLink){ ROLE=savedRole; $('#lock').remove(); return res(); }
+    if(!tokenOk && !fromLink) msg('このパソコンはまだ設定されていません。管理者から届いた「設定リンク」を開いてください。', false);
+    $('#tokenRow').style.display = 'none';
+    $('#showToken').style.display = '';
     $('#showToken').onclick=e=>{ e.preventDefault(); $('#tokenRow').style.display=''; $('#showToken').style.display='none'; $('#lockPw').focus(); };
     $('#lockRole').focus();
     $('#lockForm').addEventListener('submit', async e=>{
       e.preventDefault();
       const role=await parseRole($('#lockRole').value);
-      if(!role){ $('#lockErr').textContent='キーが違います（先生は kojinn＋個人シートの番号）'; $('#lockRole').select(); return; }
+      if(!role){ $('#lockErr').textContent='キーが違います（先生は個人シートの番号を入力）'; $('#lockRole').select(); return; }
+      if($('#tokenRow').style.display==='none' && !localStorage.getItem(TOKEN_KEY)){ $('#lockErr').textContent='このパソコンは未設定です。管理者から届いた設定リンクを開いてください。'; return; }
       if($('#tokenRow').style.display!=='none'){
         const key=$('#lockPw').value.trim();
         if(!key){ $('#lockErr').textContent='共有キーを入力してください'; $('#lockPw').focus(); return; }
@@ -1478,7 +1744,7 @@ function waitConnect(){
         const err=await Sync.check(key).catch(()=> 'GitHubに接続できませんでした');
         if(err){ $('#lockErr').textContent='共有キー：'+err; $('#lockPw').select(); return; }
         localStorage.setItem(TOKEN_KEY, key);
-      } else Sync.token=savedToken;
+      } else Sync.token=localStorage.getItem(TOKEN_KEY);
       ROLE=role; localStorage.setItem(ROLE_KEY, role.key);
       $('#lock').remove(); res();
     });
