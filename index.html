@@ -2233,7 +2233,7 @@ function addViewSheets(){
 }
 
 /* ====================== 個人シート：判定を一番左に ======================
-   職業分野の表：判定とメモ → 段階・区分・指導内容 → 生活科の関連内容 → 内容のイメージ
+   職業分野の表：判定とメモ → 段階・区分・指導内容 → 内容のイメージ → 生活科の関連内容
    生活科の表　：判断と理由メモ → 段階・内容・内容文 */
 function setupPersonalSheets(){
   for(const sh of S.sheets){
@@ -2241,7 +2241,12 @@ function setupPersonalSheets(){
     let split=36;
     for(let r=30;r<=Math.min(60,sh.maxRow);r++){ if(/^生活科/.test(fmtVal(getVal(sh,r,1)))){ split=r; break; } }
     const range=(a,b)=>Array.from({length:Math.max(0,b-a+1)},(_,i)=>a+i);
-    sh.sections=[{rows:range(1,split-1), cols:[5,6,7,8,1,2,3,4,9]}, {rows:range(split,sh.maxRow), cols:[5,6,1,2,3,4]}];
+    sh.sections=[{rows:range(1,split-1), cols:[5,6,7,8,1,2,3,9,4]}, {rows:range(split,sh.maxRow), cols:[5,6,1,2,3,4]}];
+    // 1行目（題名）と3行目（説明）の結合を「内容のイメージ」(I列)まで広げ、並べ替えても帯が途切れないようにする（表示のみ）
+    for(const row of [1,3]){
+      const m=sh.mergeAt.get(row*1000+1) || sh.mergeAt.get(row*1000+3);
+      if(m && m.top===row && m.bottom===row && m.right===8 && !sh.mergeAt.has(row*1000+9)){ m.right=9; sh.mergeAt.set(row*1000+9,m); }
+    }
     sh.textOverride=new Map([[2*1000+4,'◀ 入力完了（全部入力したら「完了」）'],[3*1000+3,JUDGE_NOTE]]);
   }
 }
