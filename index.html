@@ -2980,7 +2980,7 @@ $('#btnConn').onclick=()=>{
    ※ アプリの中での制限（共有キーを使えば技術的には回避できる）。 */
 const ROLE_KEY='shokugyo-role-v2';
 let ROLE={admin:false, sheet:null, key:''};
-const ADMIN_HASH='7c83a2ac2ace3595d6404846d1607288ac59ca0aa11f0eb8fcd125489aa26204';
+const ADMIN_HASH='92ce3e7a5df2ebe03f1f110595a34d5e223a619c0024649dd8c6a742ef1ccbb7';
 async function sha256hex(s){ const h=await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)); return [...new Uint8Array(h)].map(b=>b.toString(16).padStart(2,'0')).join(''); }
 async function parseRole(s){
   const k=String(s||'').normalize('NFKC').trim().toLowerCase();
